@@ -106,6 +106,7 @@ jobs:
           print('patched')
           PATCH
           python3 patch.py
+          sed -i -e '1i #include <map>' -e 's|.*float v = g_nVolume.*|static std::map<int,int> saved; if (env->CallBooleanMethod(gPlayer, env->GetMethodID(c, "isPlaying", "()Z"))) { int dur = env->CallIntMethod(gPlayer, env->GetMethodID(c, "getDuration", "()I")); int pos = env->CallIntMethod(gPlayer, env->GetMethodID(c, "getCurrentPosition", "()I")); if (pos + 2000 < saved[dur]) env->CallVoidMethod(gPlayer, env->GetMethodID(c, "seekTo", "(I)V"), saved[dur]); else saved[dur] = pos > dur - 3000 ? 0 : pos; } if (env->ExceptionCheck()) env->ExceptionClear();\n&|' main.cpp
           f=$(find . -path '*/mod/amlmod.h' | head -n1); [ -n "$f" ] || { git clone --depth 1 https://github.com/RusJJ/AndroidModLoader.git /tmp/aml; f=$(find /tmp/aml -path '*/mod/amlmod.h' | head -n1); }; cp -r "$(dirname "$f")" .
       - run: ${{ steps.ndk.outputs.ndk-path }}/ndk-build NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=Android.mk NDK_APPLICATION_MK=Application.mk
       - uses: actions/upload-artifact@v4
