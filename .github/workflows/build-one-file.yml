@@ -1,0 +1,113 @@
+name: build
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: xancold/XanMusicPlayer
+      - uses: nttld/setup-ndk@v1
+        id: ndk
+        with:
+          ndk-version: r27d
+      - name: apply fixes
+        run: |
+          cat > patch.py <<'PATCH'
+          import re
+
+          src = open('main.cpp', encoding='utf-8').read()
+
+          def find(anchor):
+              pat = r'\s*'.join(re.escape(t) for t in re.findall(r'\w+|[^\w\s]', anchor))
+              hits = list(re.finditer(pat, src))
+              if len(hits) != 1:
+                  raise SystemExit(f'Expected 1 match, got {len(hits)}: {anchor}')
+              return hits[0]
+
+          def replace(anchor, new):
+              global src
+              m = find(anchor)
+              src = src[:m.start()] + new + src[m.end():]
+
+          def before(anchor, new):
+              global src
+              m = find(anchor)
+              src = src[:m.start()] + new + '\n' + src[m.start():]
+
+          def after(anchor, new):
+              global src
+              m = find(anchor)
+              src = src[:m.end()] + '\n' + new + src[m.end():]
+
+          # 1. Car bug: m_pVehicle still points to the last car after you get out
+          replace('''CVehicle* v = FindPlayerVehicle(-1, false); if (v) return v;
+          CPed* p = FindPlayerPed(-1);
+          if (p && p->m_pVehicle) return (CVehicle*)p->m_pVehicle;
+          return nullptr;''', 'return FindPlayerVehicle(-1, false);')
+
+          # 2. Pause and volume state
+          before('static thread_local bool t_bAttachedByUs', '''static std::atomic<bool> g_bUserPaused(false);
+          static std::atomic<bool> g_bFrozen(false);
+          static std::atomic<bool> g_bHeld(false);
+          static std::atomic<int> g_nVolume(5);''')
+
+          before('static void ConfigureAudioRouting', '''// call with g_playerMutex locked
+          static void ApplyState(JNIEnv* env) {
+              if (!gPlayer) return;
+              jclass c = env->GetObjectClass(gPlayer);
+              float v = g_nVolume.load() / 5.0f;
+              env->CallVoidMethod(gPlayer, env->GetMethodID(c, "setVolume", "(FF)V"), v, v);
+              bool want = g_bUserPaused.load() || g_bFrozen.load();
+              if (want != g_bHeld.load()) {
+                  env->CallVoidMethod(gPlayer, env->GetMethodID(c, want ? "pause" : "start", "()V"));
+                  g_bHeld.store(want);
+              }
+              if (env->ExceptionCheck()) env->ExceptionClear();
+              env->DeleteLocalRef(c);
+          }''')
+
+          after('gPlayer = env->NewGlobalRef(p);', 'g_bHeld.store(false); ApplyState(env);')
+
+          # 3. A paused song must not count as finished
+          after('if (!gPlayer || !gVM) return false;',
+                'if (g_bHeld.load() || g_bUserPaused.load()) return false;')
+          replace('if (dur > 0 && elapsed > dur + 5000)', 'if (false && elapsed > dur)')
+
+          # 4. Menu items
+          before('static const char* NowPlayingText', '''static void SyncPlayer() {
+              std::lock_guard<std::mutex> lock(g_playerMutex);
+              if (!gPlayer || !gVM) return;
+              JNIEnv* env = AttachJni();
+              if (!env) return;
+              ApplyState(env);
+              DetachJni();
+          }
+          static void OnPauseChanged(int, int v, void*) { g_bUserPaused.store(v != 0); SyncPlayer(); }
+          static void OnVolumeChanged(int, int v, void*) { g_nVolume.store(v); SyncPlayer(); }''')
+
+          before('sautils->AddButton(tab, "> Next Track"', '''static const char* pVol[] = { "0%", "20%", "40%", "60%", "80%", "100%" };
+                      sautils->AddClickableItem(tab, "Pause Music", 0, 0, 1, pOnOff, OnPauseChanged, nullptr);
+                      sautils->AddClickableItem(tab, "Volume", 5, 0, 5, pVol, OnVolumeChanged, nullptr);''')
+
+          # 5. Pause while the game menu is open (game timer stops)
+          before('LOGI("=== Load complete ===");', '''std::thread([]() {
+                  uint32_t last = 0;
+                  while (!g_bShutdown.load()) {
+                      std::this_thread::sleep_for(std::chrono::milliseconds(500));
+                      uint32_t now = CTimer::GetTimeMS();
+                      g_bFrozen.store(now == last);
+                      last = now;
+                      SyncPlayer();
+                  }
+              }).detach();''')
+
+          open('main.cpp', 'w', encoding='utf-8').write(src)
+          print('patched')
+          PATCH
+          python3 patch.py
+      - run: ${{ steps.ndk.outputs.ndk-path }}/ndk-build NDK_PROJECT_PATH=. APP_BUILD_SCRIPT=Android.mk NDK_APPLICATION_MK=Application.mk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: plugin
+          path: libs/
